@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import base64
 import io
 import re
 from typing import Any
 
 import pandas as pd
 import pdfplumber
+import fitz
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from reportlab.lib import colors
@@ -13,7 +15,7 @@ from reportlab.lib.pagesizes import A4, landscape, portrait
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 
-app = FastAPI(title="PDF Table Cleaner", version="1.0.0")
+app = FastAPI(title="PDF Table Cleaner", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,6 +31,15 @@ app.add_middleware(
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 
+# These phrases identify the separate footer sheet produced by the
+# converter used for the supplied delivery-challan sample.
+FOOTER_MARKERS = (
+    "simple invoicing",
+    "billing and payments",
+    "computer generated document",
+    "visit getswipe.in",
+)
+
 
 def clean_cell(value: Any) -> str:
     if value is None:
@@ -36,7 +47,47 @@ def clean_cell(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value)).strip()
 
 
-def extract_tables(pdf_bytes: bytes) -> list[dict[str, Any]]:
+def find_footer_lines(pdf_bytes: bytes) -> list[dict[str, Any]]:
+    """Find converter-style footer text near the bottom of each page."""
+    footer_lines: list[dict[str, Any]] = []
+    try:
+        document = fitz.open(stream=pdf_bytes, filetype="pdf")
+        for page_number, page in enumerate(document, start=1):
+            page_height = page.rect.height
+            data = page.get_text("dict")
+            for block in data.get("blocks", []):
+                for line in block.get("lines", []):
+                    spans = line.get("spans", [])
+                    text = clean_cell(" ".join(span.get("text", "") for span in spans))
+                    if not text:
+                        continue
+                    y0 = min((span["bbox"][1] for span in spans), default=0)
+                    lower_text = text.lower()
+                    is_footer_marker = any(marker in lower_text for marker in FOOTER_MARKERS)
+                    is_page_disclaimer = bool(
+                        re.search(r"page\s+\d+\s*/\s*\d+", lower_text)
+                        and ("computer generated" in lower_text or "no signature" in lower_text)
+                    )
+                    if y0 >= page_height * 0.88 and (is_footer_marker or is_page_disclaimer):
+                        rects = [fitz.Rect(span["bbox"]) for span in spans if span.get("text", "").strip()]
+                        if rects:
+                            footer_lines.append({
+                                "page": page_number,
+                                "text": text,
+                                "rect": (
+                                    min(r.x0 for r in rects),
+                                    min(r.y0 for r in rects),
+                                    max(r.x1 for r in rects),
+                                    max(r.y1 for r in rects),
+                                ),
+                            })
+        document.close()
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Could not inspect PDF footer: {exc}") from exc
+    return footer_lines
+
+
+def extract_tables(pdf_bytes: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     found: list[dict[str, Any]] = []
     try:
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -53,18 +104,33 @@ def extract_tables(pdf_bytes: bytes) -> list[dict[str, Any]]:
                         "page": page_number,
                         "page_table_index": table_number,
                         "rows": rows,
+                        "kind": "table",
                     })
+
+        footer_lines = find_footer_lines(pdf_bytes)
+        # A footer exported as its own Excel tab is a separate detected section.
+        if footer_lines:
+            footer_rows = [[line["text"]] for line in footer_lines]
+            found.append({
+                "global_index": len(found) + 1,
+                "page": footer_lines[0]["page"],
+                "page_table_index": 2,
+                "rows": footer_rows,
+                "kind": "footer",
+            })
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Could not read this PDF: {exc}") from exc
-    return found
+    return found, footer_lines
 
 
 def make_excel(tables: list[dict[str, Any]]) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        for item in tables:
+        for position, item in enumerate(tables, start=1):
             df = pd.DataFrame(item["rows"])
-            sheet = f"Table_{item['global_index']}"[:31]
+            sheet = f"Table {position}"[:31]
             df.to_excel(writer, sheet_name=sheet, index=False, header=False)
             ws = writer.sheets[sheet]
             ws.freeze_panes = "A1"
@@ -119,6 +185,26 @@ def make_a4_pdf(tables: list[dict[str, Any]], landscape_mode: bool = False) -> b
     return output.read()
 
 
+def remove_footer_from_original_pdf(pdf_bytes: bytes, footer_lines: list[dict[str, Any]]) -> bytes:
+    """Redact only the footer text, retaining the original page design and images."""
+    document = fitz.open(stream=pdf_bytes, filetype="pdf")
+    for line in footer_lines:
+        page_index = line["page"] - 1
+        if 0 <= page_index < len(document):
+            page = document[page_index]
+            rect = fitz.Rect(line["rect"])
+            rect.x0 -= 1
+            rect.y0 -= 0.5
+            rect.x1 += 1
+            rect.y1 += 0.5
+            page.add_redact_annot(rect, fill=(1, 1, 1))
+    for page in document:
+        page.apply_redactions(images=0, graphics=0, text=0)
+    result = document.tobytes(garbage=4, deflate=True)
+    document.close()
+    return result
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -134,20 +220,26 @@ async def process_pdf(file: UploadFile = File(...), orientation: str = "portrait
     if len(pdf_bytes) > MAX_FILE_BYTES:
         raise HTTPException(status_code=413, detail="File is too large. Maximum size is 20 MB.")
 
-    detected = extract_tables(pdf_bytes)
+    detected, footer_lines = extract_tables(pdf_bytes)
     if len(detected) < 2:
         raise HTTPException(
             status_code=422,
-            detail=f"Only {len(detected)} table(s) detected. At least two are required to remove the second table.",
+            detail=f"Only {len(detected)} section(s) detected. At least two are required to remove the second section.",
         )
 
     removed = detected[1]
     kept = [item for i, item in enumerate(detected) if i != 1]
     excel_bytes = make_excel(kept)
-    pdf_out = make_a4_pdf(kept, landscape_mode=(orientation == "landscape"))
+
+    # Preserve the source PDF's exact layout, logo, borders and images when
+    # the second detected section is its converter-style footer.
+    if removed["kind"] == "footer":
+        pdf_out = remove_footer_from_original_pdf(pdf_bytes, footer_lines)
+    else:
+        pdf_out = make_a4_pdf(kept, landscape_mode=(orientation == "landscape"))
 
     return {
-        "message": "Processed successfully. The second detected table was removed.",
+        "message": "Processed successfully. The second detected section was removed.",
         "detected_table_count": len(detected),
         "removed_table": {
             "table_number": 2,
@@ -158,6 +250,6 @@ async def process_pdf(file: UploadFile = File(...), orientation: str = "portrait
             {"table_number": item["global_index"], "original_page": item["page"]}
             for item in kept
         ],
-        "excel_base64": __import__("base64").b64encode(excel_bytes).decode("ascii"),
-        "pdf_base64": __import__("base64").b64encode(pdf_out).decode("ascii"),
+        "excel_base64": base64.b64encode(excel_bytes).decode("ascii"),
+        "pdf_base64": base64.b64encode(pdf_out).decode("ascii"),
     }
