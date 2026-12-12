@@ -21,7 +21,7 @@ app.add_middleware(
         "http://localhost:3000",
         "https://pdf-table-omega.vercel.app",
     ],
-    allow_origin_regex=r"https://.*\\.vercel\\.app",
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
@@ -33,7 +33,7 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 def clean_cell(value: Any) -> str:
     if value is None:
         return ""
-    return re.sub(r"\\s+", " ", str(value)).strip()
+    return re.sub(r"\s+", " ", str(value)).strip()
 
 
 def extract_tables(pdf_bytes: bytes) -> list[dict[str, Any]]:
