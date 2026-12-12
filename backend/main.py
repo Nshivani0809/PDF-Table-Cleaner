@@ -187,27 +187,50 @@ def make_a4_pdf(tables: list[dict[str, Any]], landscape_mode: bool = False) -> b
 
 
 def remove_footer_from_original_pdf(pdf_bytes: bytes, footer_lines: list[dict[str, Any]]) -> bytes:
-    """Remove converter footer text, logo images and footer artwork while preserving the challan."""
+    """
+    Remove the converter's separate watermark/footer image objects and footer text.
+    The original PDF page is edited in place: the challan table, vector rules,
+    supplier logo, and all other page content are not reconstructed or redrawn.
+    """
     document = fitz.open(stream=pdf_bytes, filetype="pdf")
     footer_pages = {line["page"] - 1 for line in footer_lines}
 
-    for page_index in footer_pages:
-        if 0 <= page_index < len(document):
-            page = document[page_index]
-            # The supplied converter places its Swipe/Powered By branding in
-            # the bottom 7% of the page, below the challan's bank/signatory area.
-            footer_band = fitz.Rect(0, page.rect.height * 0.93, page.rect.width, page.rect.height)
-            page.add_redact_annot(footer_band, fill=(1, 1, 1))
+    for page_index, page in enumerate(document):
+        page_width = page.rect.width
+        page_height = page.rect.height
 
-    # Remove overlapping image pixels and vector footer artwork only inside
-    # the footer band; the challan body and its SR Enterprises logo are above it.
+        # Find only standalone, page-sized square image overlays (the diagonal
+        # watermark in the supplied converter PDF) and the small bottom-right
+        # branding image. Do not remove the supplier logo or ordinary content.
+        image_xrefs = {item[0] for item in page.get_images(full=True)}
+        for xref in image_xrefs:
+            for rect in page.get_image_rects(xref):
+                is_large_square_overlay = (
+                    rect.width >= page_width * 0.85
+                    and rect.height >= page_height * 0.65
+                    and 0.85 <= (rect.width / max(rect.height, 1)) <= 1.15
+                )
+                is_bottom_right_footer_art = (
+                    rect.y0 >= page_height * 0.90
+                    and rect.x0 >= page_width * 0.50
+                )
+                if is_large_square_overlay or is_bottom_right_footer_art:
+                    page.delete_image(xref)
+                    break
+
+        # Redact only the exact footer text spans detected earlier. Never paint
+        # a broad footer band over the challan's bank/signatory section.
+        if page_index in footer_pages:
+            for line in footer_lines:
+                if line["page"] - 1 == page_index:
+                    page.add_redact_annot(fitz.Rect(line["rect"]), fill=(1, 1, 1))
+
     for page in document:
-        page.apply_redactions(images=2, graphics=1, text=0)
+        page.apply_redactions(images=0, graphics=0, text=0)
 
     result = document.tobytes(garbage=4, deflate=True)
     document.close()
     return result
-
 
 @app.get("/health")
 def health():
