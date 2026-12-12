@@ -38,6 +38,7 @@ FOOTER_MARKERS = (
     "billing and payments",
     "computer generated document",
     "visit getswipe.in",
+    "powered by",
 )
 
 
@@ -186,20 +187,23 @@ def make_a4_pdf(tables: list[dict[str, Any]], landscape_mode: bool = False) -> b
 
 
 def remove_footer_from_original_pdf(pdf_bytes: bytes, footer_lines: list[dict[str, Any]]) -> bytes:
-    """Redact only the footer text, retaining the original page design and images."""
+    """Remove converter footer text, logo images and footer artwork while preserving the challan."""
     document = fitz.open(stream=pdf_bytes, filetype="pdf")
-    for line in footer_lines:
-        page_index = line["page"] - 1
+    footer_pages = {line["page"] - 1 for line in footer_lines}
+
+    for page_index in footer_pages:
         if 0 <= page_index < len(document):
             page = document[page_index]
-            rect = fitz.Rect(line["rect"])
-            rect.x0 -= 1
-            rect.y0 -= 0.5
-            rect.x1 += 1
-            rect.y1 += 0.5
-            page.add_redact_annot(rect, fill=(1, 1, 1))
+            # The supplied converter places its Swipe/Powered By branding in
+            # the bottom 7% of the page, below the challan's bank/signatory area.
+            footer_band = fitz.Rect(0, page.rect.height * 0.93, page.rect.width, page.rect.height)
+            page.add_redact_annot(footer_band, fill=(1, 1, 1))
+
+    # Remove overlapping image pixels and vector footer artwork only inside
+    # the footer band; the challan body and its SR Enterprises logo are above it.
     for page in document:
-        page.apply_redactions(images=0, graphics=0, text=0)
+        page.apply_redactions(images=2, graphics=1, text=0)
+
     result = document.tobytes(garbage=4, deflate=True)
     document.close()
     return result
