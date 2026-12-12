@@ -17,7 +17,11 @@ app = FastAPI(title="PDF Table Cleaner", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=[
+        "http://localhost:3000",
+        "https://pdf-table-omega.vercel.app",
+    ],
+    allow_origin_regex=r"https://.*\\.vercel\\.app",
     allow_credentials=True,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
@@ -157,3 +161,4 @@ async def process_pdf(file: UploadFile = File(...), orientation: str = "portrait
         "excel_base64": __import__("base64").b64encode(excel_bytes).decode("ascii"),
         "pdf_base64": __import__("base64").b64encode(pdf_out).decode("ascii"),
     }
+}
