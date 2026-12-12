@@ -157,4 +157,3 @@ async def process_pdf(file: UploadFile = File(...), orientation: str = "portrait
         "excel_base64": __import__("base64").b64encode(excel_bytes).decode("ascii"),
         "pdf_base64": __import__("base64").b64encode(pdf_out).decode("ascii"),
     }
-}
